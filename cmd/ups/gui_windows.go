@@ -858,6 +858,9 @@ type guiRefs struct {
 	footerURL string
 	runLbl    *walk.Label
 
+	// hintLogged 记录上次写进日志的"连不上"诊断，内容不变就不重复刷
+	hintLogged string
+
 	// 低电量保护设置控件
 	cfgMsg   *walk.Label
 	cbEnable *walk.CheckBox
@@ -1272,8 +1275,17 @@ func (r *guiRefs) update(s *protocol.Sample, di deviceInfo, connErr error) {
 	}
 
 	if connErr != nil || s == nil {
-		r.banner.set("UGREEN UPS Monitor", "设备未连接 · 正在重试…", "USB HID", "--", "剩余电量")
-		r.dev.SetText("请检查 UPS 的 USB 数据线是否已连接：" + di.Product)
+		// 断连时别只说"未连接"：总线上若有个"描述符请求失败"的设备，
+		// 说明 UPS 插着但固件不响应，反复插拔同一根线是没用的。
+		sub := "设备未连接 · 正在重试…"
+		why := "请检查 UPS 的 USB 数据线是否已连接：" + di.Product
+		if hint := usbHintCached(); hint != "" {
+			sub = "设备未连接 · 端口上的设备无响应"
+			why = "USB 端口上检测到设备，但它不响应描述符请求 —— 请拔掉 USB 线、给 UPS 本体断电重启后再插回（完整说明见日志）"
+			r.logConnHintOnce(hint)
+		}
+		r.banner.set("UGREEN UPS Monitor", sub, "USB HID", "--", "剩余电量")
+		r.dev.SetText(why)
 		r.socTxt.SetText("—")
 		r.socBar.SetValue(0)
 		if r.chart != nil {
@@ -1359,6 +1371,15 @@ func (r *guiRefs) setCellSum(text string) {
 	if r.cellSum != nil {
 		_ = r.cellSum.SetText(text)
 	}
+}
+
+// logConnHintOnce 把"连不上"的完整诊断写进日志一次；之后内容不变就不再重复刷。
+func (r *guiRefs) logConnHintOnce(hint string) {
+	if r.hintLogged == hint {
+		return
+	}
+	r.hintLogged = hint
+	logf("连接失败诊断:\n%s", hint)
 }
 
 // setStats 刷新底部长期运行统计（已运行时长 + 累计帧数）。

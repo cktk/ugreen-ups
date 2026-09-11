@@ -18,6 +18,7 @@ import (
 	"runtime/debug"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -228,6 +229,58 @@ func openUPS() (*hid.Device, error) {
 	return hid.OpenVendor()
 }
 
+// usbProbeHint 在找不到 UPS 时，把"为什么连不上"翻译成人能执行的原因。
+// 返回空字符串表示总线上没发现异常设备，交给调用方给通用提示。
+//
+// 最值得解释的一种情况是"设备描述符请求失败"：端口明确看到有东西插着，
+// 但设备连最基本的 GET_DESCRIPTOR 都不应答，于是它连 USB 设备都算不上，
+// 自然也不会出现在 HID 枚举结果里。此时界面若只说"未连接"，用户只会
+// 反复插拔同样一根线；必须告诉他换成"给设备本体断电重启"。
+func usbProbeHint() string {
+	for _, p := range hid.ScanProblemUSB() {
+		if !p.DescriptorFailure() {
+			continue
+		}
+		return fmt.Sprintf(
+			"USB 端口上检测到设备（%s），但它不响应设备描述符请求（USB\\DEVICE_DESCRIPTOR_FAILURE）。\n"+
+				"  端口能看到有东西插着，设备却连最基本的 USB 握手都不应答，所以系统没把它识别成 USB 设备，\n"+
+				"  程序也就无从打开它。常见成因：① 设备固件卡死；② 数据线是只充电线或已损坏。\n"+
+				"  处理办法：拔掉 USB 线，给 UPS 本体断电重启（拔掉电源适配器、关闭输出开关，等待约 1 分钟）\n"+
+				"  后再插回；换一根确定能传数据的 USB 线、换一个 USB 口也值得一试。",
+			p.InstanceID)
+	}
+	return ""
+}
+
+// usbHintCached 缓存 usbProbeHint 的结果：断连时每秒都会问一次，
+// 而扫一遍 USB 类设备要遍历设备树，没必要按刷新频率反复做。
+func usbHintCached() string {
+	usbHintMu.Lock()
+	defer usbHintMu.Unlock()
+	if time.Since(usbHintAt) < usbHintTTL {
+		return usbHintVal
+	}
+	usbHintVal = usbProbeHint()
+	usbHintAt = time.Now()
+	return usbHintVal
+}
+
+var (
+	usbHintMu  sync.Mutex
+	usbHintVal string
+	usbHintAt  time.Time
+	usbHintTTL = 5 * time.Second
+)
+
+// connFailHint 拼出"连不上"时的完整提示：通用建议 + 总线上的具体异常（若有）。
+func connFailHint() string {
+	hint := "请检查 UPS 的 USB 数据线是否已连接（换一个 USB 口或换一根数据线也可以试试）。"
+	if specific := usbHintCached(); specific != "" {
+		hint = specific
+	}
+	return hint
+}
+
 func listDevices() {
 	infos, err := hid.List()
 	if err != nil {
@@ -251,6 +304,7 @@ func runOnce() {
 	dev, err := openUPS()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "%s连接 UPS 失败: %v%s\n", cRed, err, cReset)
+		fmt.Fprintln(os.Stderr, connFailHint())
 		os.Exit(1)
 	}
 	defer dev.Close()
